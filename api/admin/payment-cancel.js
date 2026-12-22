@@ -42,14 +42,77 @@ function getSupabaseConfig() {
   return { url, anonKey };
 }
 
-function getNicepayConfig() {
-  const clientKey = process.env.NICEPAY_CLIENT_KEY || "";
-  const secretKey = process.env.NICEPAY_SECRET_KEY || "";
+// 나이스페이 키 세트 — 사업자등록번호 변경(2026-12)으로 계약이 새로 생겨, 한동안 결제가 두 계약에
+// 나뉘어 있다. 취소·조회는 그 결제를 승인한 계약의 키로만 가능하다.
+//   · 현재 계약: NICEPAY_CLIENT_KEY / NICEPAY_SECRET_KEY
+//   · 이전 계약: NICEPAY_LEGACY_CLIENT_KEY / NICEPAY_LEGACY_SECRET_KEY (선택)
+// 이전 계약 키가 없으면(또는 현재 키와 같으면) 세트가 하나뿐이라 기존과 완전히 같게 동작한다.
+function buildNicepayKeySet(label, clientKey, secretKey) {
+  if (!clientKey || !secretKey) return null;
   // 샌드박스 키(S2_ 접두사)면 샌드박스 API로 자동 라우팅 (nicepay-return.js와 동일 규칙)
   const apiBase =
     process.env.NICEPAY_API_BASE ||
     (clientKey.startsWith("S2_") ? NICEPAY_SANDBOX_API_BASE : NICEPAY_PROD_API_BASE);
-  return { clientKey, secretKey, apiBase };
+  return { label, clientKey, secretKey, apiBase };
+}
+
+function getNicepayKeySets() {
+  const current = buildNicepayKeySet("current", process.env.NICEPAY_CLIENT_KEY || "", process.env.NICEPAY_SECRET_KEY || "");
+  const legacy = buildNicepayKeySet(
+    "legacy",
+    process.env.NICEPAY_LEGACY_CLIENT_KEY || "",
+    process.env.NICEPAY_LEGACY_SECRET_KEY || "",
+  );
+  const sets = [];
+  if (current) sets.push(current);
+  if (legacy && legacy.clientKey !== current?.clientKey) sets.push(legacy);
+  return sets;
+}
+
+// 거래조회 1회 — 지정한 키 세트로 GET /v1/payments/{tid}. 파싱된 응답(실패 시 null)을 그대로 반환.
+async function inquireNicepayPayment(keySet, tid) {
+  try {
+    const auth = "Basic " + Buffer.from(`${keySet.clientKey}:${keySet.secretKey}`).toString("base64");
+    const resp = await fetchWithTimeout(`${keySet.apiBase}/v1/payments/${encodeURIComponent(tid)}`, {
+      headers: { Authorization: auth },
+    });
+    return await resp.json().catch(() => null);
+  } catch {
+    return null;
+  }
+}
+
+// 결제가 속한 계약은 바뀌지 않으므로 한 번 확인한 결과는 인스턴스가 살아 있는 동안 재사용한다.
+const nicepayOwnerCache = new Map();
+const NICEPAY_OWNER_CACHE_MAX = 500;
+
+// 이 결제(tid)를 승인한 계약의 키 세트를 찾는다.
+//   · 세트가 하나면 그대로 반환(조회 추가 호출 없음).
+//   · 둘이면 읽기 전용 거래조회로 확인한다 — 조회가 성공(0000)하고 tid가 일치하는 쪽이 주인.
+//     거래번호 형식으로 계약을 추측하지 않는다(공식 문서에 TID 구성 규칙이 없다).
+//   · 어느 쪽으로도 확인되지 않으면 keySet=null(reason "unresolved") — 호출부는 취소를 보내지 않는다.
+//     다른 계약의 키로 취소를 시도하지 않기 위한 선택이며, 조회가 회복되면 재시도로 풀린다.
+// 방금 조회해서 확인한 경우에는 그 응답(body)도 함께 돌려줘 호출부가 재조회 없이 쓸 수 있다.
+async function resolveNicepayKeySet(tid) {
+  const sets = getNicepayKeySets();
+  if (sets.length === 0) return { keySet: null, reason: "missing" };
+  if (sets.length === 1) return { keySet: sets[0] };
+  const cachedClientKey = nicepayOwnerCache.get(tid);
+  const cached = cachedClientKey ? sets.find((set) => set.clientKey === cachedClientKey) : null;
+  if (cached) return { keySet: cached };
+  for (const keySet of sets) {
+    const body = await inquireNicepayPayment(keySet, tid);
+    if (body?.resultCode === "0000" && body.tid === tid) {
+      if (nicepayOwnerCache.size >= NICEPAY_OWNER_CACHE_MAX) nicepayOwnerCache.clear();
+      nicepayOwnerCache.set(tid, keySet.clientKey);
+      return { keySet, body };
+    }
+  }
+  console.error("[payment-cancel] nicepay 계약 확인 실패 — 어느 키 세트로도 거래가 조회되지 않음", {
+    tid,
+    tried: sets.map((set) => set.label),
+  });
+  return { keySet: null, reason: "unresolved" };
 }
 
 function parseBearerToken(authHeader) {
@@ -137,17 +200,13 @@ async function cancelTossPayment({ paymentKey, reason, cancelAmount, idempotency
 // 나이스페이 거래 조회 — GET /v1/payments/{tid}. 취소 실패가 '이미 취소된 결제' 때문인지 판별용.
 // status: paid/ready/failed/cancelled(전액취소)/partialCancelled/expired, balanceAmt: 취소 가능 잔액.
 // 파싱된 응답을 그대로 반환한다(resultCode 판정은 호출부) — 실패 진단 로그에 원본이 필요.
+// 계약이 둘일 때는 이 결제를 승인한 계약의 키로 조회한다(resolveNicepayKeySet).
 async function getNicepayPayment(tid) {
-  const { clientKey, secretKey, apiBase } = getNicepayConfig();
-  try {
-    const auth = "Basic " + Buffer.from(`${clientKey}:${secretKey}`).toString("base64");
-    const resp = await fetchWithTimeout(`${apiBase}/v1/payments/${encodeURIComponent(tid)}`, {
-      headers: { Authorization: auth },
-    });
-    return await resp.json().catch(() => null);
-  } catch {
-    return null;
-  }
+  const { keySet, body } = await resolveNicepayKeySet(tid);
+  if (!keySet) return null;
+  // 계약 확인 과정에서 방금 받은 조회 응답이 있으면 그대로 쓴다(같은 조회의 중복 호출 방지)
+  if (body) return body;
+  return inquireNicepayPayment(keySet, tid);
 }
 
 // 나이스페이 결제 취소 — POST /v1/payments/{tid}/cancel (Basic clientKey:secretKey).
@@ -166,14 +225,25 @@ async function getNicepayPayment(tid) {
 //   전액취소 전 거래조회로 "나이스페이 잔액 == 취소 예정액"을 확인해
 //   DB 드리프트(콘솔 부분취소 등)로 장부가 어긋나는 것을 막는다.
 async function cancelNicepayPayment({ tid, reason, cancelOrderId, cancelAmt, fullCancel = false, isRetry = false }) {
-  const { clientKey, secretKey, apiBase } = getNicepayConfig();
-  if (!clientKey || !secretKey) {
+  const resolved = await resolveNicepayKeySet(tid);
+  if (!resolved.keySet) {
+    if (resolved.reason === "unresolved") {
+      // 계약이 둘인데 어느 쪽 결제인지 조회로 확인하지 못함 — 취소를 보내지 않는다(돈은 그대로).
+      return {
+        ok: false,
+        code: "NICEPAY_CONTRACT_UNRESOLVED",
+        message:
+          "나이스페이에서 이 결제를 조회하지 못해 어느 계약의 결제인지 확인할 수 없습니다. 결제는 취소되지 않았습니다. " +
+          "잠시 후 다시 시도해주세요. 계속되면 admin 서버의 나이스페이 키 설정을 확인해주세요.",
+      };
+    }
     return {
       ok: false,
       code: "NICEPAY_CONFIG_MISSING",
       message: "나이스페이 취소 설정(NICEPAY_CLIENT_KEY/SECRET_KEY)이 admin 서버에 없습니다. Vercel 환경 변수를 확인해주세요.",
     };
   }
+  const { clientKey, secretKey, apiBase } = resolved.keySet;
   try {
     // 전액취소 사전 검증 — 잔액이 취소 예정액과 다르면 진행하지 않는다 (재시도 호출은
     // U112 게이트에서 이미 검증됨). 조회 자체가 실패하면 취소 시도로 진행 — 취소 API의
@@ -250,6 +320,7 @@ async function cancelNicepayPayment({ tid, reason, cancelOrderId, cancelAmt, ful
     // 여기 도달 = 진짜 실패. 운영 진단용 로그 (취소 응답 + 거래조회 결과 원본)
     console.error("[payment-cancel] nicepay cancel failed", {
       tid,
+      contract: resolved.keySet.label,
       cancelOrderId,
       cancelAmt,
       cancelHttp: resp.status,

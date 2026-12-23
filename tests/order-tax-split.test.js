@@ -1,4 +1,5 @@
-// 주문 과세·면세 구분(20261223025703_order_tax_split): 대표가 준 금액 예시가 원 단위까지 나오는지,
+// 주문 과세·면세 구분(20261223025703_order_tax_split + 20261223032044_order_tax_split_exact_division):
+// 대표가 준 금액 예시가 원 단위까지 나오는지,
 // 주문·품목·환불에 구분이 남는지, 계산이 실패해도 주문이 만들어지는지를 PGlite PostgreSQL에서 실제로 실행해 확인한다.
 // 운영 DB에는 접속하지 않는다.
 import { after, before, test } from 'node:test';
@@ -6,10 +7,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { PGlite } from '@electric-sql/pglite';
 
-const migration = readFileSync(
-  new URL('../supabase/migrations/20261223025703_order_tax_split.sql', import.meta.url),
-  'utf8',
-).replaceAll('\r\n', '\n');
+const readMigration = (name) => readFileSync(new URL(`../supabase/migrations/${name}.sql`, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+const migrations = [readMigration('20261223025703_order_tax_split'), readMigration('20261223032044_order_tax_split_exact_division')];
 
 const db = new PGlite();
 const member = '00000000-0000-0000-0000-0000000000aa';
@@ -86,7 +85,8 @@ before(async () => {
       recovery_required_at timestamptz, refund_reason text, updated_at timestamptz);
 
     -- 상품 1: 중고 교재(규칙 없음), 2: 기본 세트, 3: 도착편이 기본 구성에 든 세트, 4: 옵션별 규칙(도착편 별도 옵션)
-    insert into public.products(id) values (1),(2),(3),(4);
+    -- 상품 5: 과세 비율이 정확히 1/3(순환소수)인 상품 — 나눗셈 정밀도 확인용
+    insert into public.products(id) values (1),(2),(3),(4),(5);
     insert into public.books(id, product_id, title, option, brand, subject, price) values
       (11, 1, '중고 교재 A', '', '시대인재', '수학', 20000),
       (12, 1, '중고 교재 B', '', 'EBS', '국어', 12000),
@@ -94,18 +94,22 @@ before(async () => {
       (22, 2, '일성월심 기본 세트', '', '수북', '종합', 259000),
       (31, 3, '일성월심 세트(도착편 포함)', '', '수북', '종합', 259000),
       (41, 4, '일성월심', '기본 세트', '수북', '종합', 259000),
-      (42, 4, '일성월심', '기본 세트 + 수학 도착편', '수북', '종합', 274000);
+      (42, 4, '일성월심', '기본 세트 + 수학 도착편', '수북', '종합', 274000),
+      (51, 5, '삼분의 일 과세 상품', '', '수북', '종합', 300000),
+      (52, 5, '삼분의 일 과세 상품', '', '수북', '종합', 300000);
     insert into public.coupons(id, discount_type, discount_value, scope_brand) values
       (1, 'fixed', 2000, null), (2, 'fixed', 10000, null), (3, 'fixed', 5000, '시대인재'), (4, 'free_shipping', 0, null);
     select set_config('test.uid', '${member}', false), set_config('test.admin', 'true', false);
   `);
-  await db.exec(migration);
+  for (const sql of migrations) await db.exec(sql);
   const rule = (productId, option, taxable, taxFree, extra = 0) =>
     db.query('select public.admin_set_product_tax_rule($1,$2,$3,$4,$5,$6)', [productId, option, taxable, taxFree, extra, '대표 답변 2026-12-23']);
   await rule(2, '', GOODS, BOOKS_BASE);
   await rule(3, '', GOODS, BOOKS_WITH_ARRIVAL);
   await rule(4, '', GOODS, BOOKS_BASE);
   await rule(4, '기본 세트 + 수학 도착편', GOODS, BOOKS_BASE, 15000);
+  // 굿즈 10 × 1.1 = 11, 교재 22 → 과세 비율 11/33 = 1/3
+  await rule(5, '', 10, 22);
 });
 after(async () => { await db.close(); });
 
@@ -138,6 +142,28 @@ test('대표 답변의 금액 예시가 원 단위까지 나온다', async (t) =
     // 상품 과세 64,822 + 배송비 과세 750 = 65,572 → 부가세 5,961(= 5,893 + 68)
     assert.deepEqual(amounts(value), { taxFree: 196428, supply: 59611, vat: 5961 });
   });
+});
+
+test('정확히 나누어떨어지는 금액에서 1원이 빠지지 않는다(비율이 순환소수여도)', async () => {
+  // 300,000원 × 1/3 = 100,000원 — 소수 비율(0.3333…)을 곱하면 99,999.99…가 되어 99,999원이 된다
+  const single = await split([51]);
+  assert.equal(single.taxable_amount, 100000);
+  assert.deepEqual(amounts(single), { taxFree: 200000, supply: 90909, vat: 9091 });
+  // 배송비 3,000원도 1/3이 정확히 1,000원
+  const withFee = await split([51], { fee: 3000 });
+  assert.equal(withFee.shipping_taxable_amount, 1000);
+  assert.equal(withFee.taxable_amount, 101000);
+  // 쿠폰 30,000원을 같은 값 두 품목에 나누면 정확히 15,000원씩, 과세분은 285,000 × 1/3 = 95,000원씩
+  const pair = await split([51, 52], { couponIds: [51, 52], coupon: 30000 });
+  assert.deepEqual(pair.items.map((item) => [item.net_amount, item.taxable_amount]), [[285000, 95000], [285000, 95000]]);
+  // 부가세 반올림: 과세분 11원 → 1원, 16원 → 1원(1.45), 17원 → 2원(1.55)
+  for (const [amount, taxable, vat] of [[33, 11, 1], [48, 16, 1], [51, 17, 2]]) {
+    const value = (await one(
+      'select public.product_taxable_amount($1,$1,10,22,0) as taxable, div((2 * public.product_taxable_amount($1,$1,10,22,0) + 11)::numeric, 22::numeric)::integer as vat',
+      [amount],
+    ));
+    assert.deepEqual([value.taxable, value.vat], [taxable, vat], `${amount}원`);
+  }
 });
 
 test('쿠폰·포인트 배분 — 합계가 항상 결제 총액과 같다', async () => {
@@ -307,6 +333,14 @@ test('환불: 품목의 결제 당시 비율로 면세 몫을 나누고 누계�
     assert.deepEqual([done.refunded_amount, done.refunded_tax_free_amount], [271000, 206178]);
   });
 
+  await t.test('과세 비율 1/3 상품의 부분 환불 — 3원마다 과세 1원이 정확히', async () => {
+    const { id, items: [a] } = await paid([51, 52]);
+    assert.equal((await order(id)).pg_tax_free_amount, 400000);
+    assert.equal((await quote(id, [a.id], 300000)).refund_tax_free_amount, 200000);
+    assert.equal((await quote(id, [a.id], 3)).refund_tax_free_amount, 2);
+    assert.equal((await quote(id, [a.id], 150000)).refund_tax_free_amount, 100000);
+  });
+
   await t.test('남은 과세·면세 한도를 넘지 않는다', async () => {
     const { id, items: [setItem, book] } = await paid([21, 12]);
     // 세트 품목을 골라 놓고 270,000원(남은 271,000원 중)을 환불 — 과세분은 주문의 과세 총액 64,822원을 넘을 수 없다
@@ -349,10 +383,12 @@ test('권한: 새 함수·테이블은 관리자와 서버만', async () => {
   const acl = await rows(`
     select p.proname, coalesce(p.proacl::text, '') as acl
       from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-     where (n.nspname = 'public' and p.proname in ('compute_order_tax_split','product_taxable_ratio','admin_get_refund_tax_free','admin_set_product_tax_rule','admin_delete_product_tax_rule'))
+     where (n.nspname = 'public' and p.proname in ('compute_order_tax_split','product_taxable_amount','admin_get_refund_tax_free','admin_set_product_tax_rule','admin_delete_product_tax_rule'))
         or (n.nspname = 'subook_refund_internal' and p.proname = 'refund_tax_free_portion')
      order by p.proname`);
   assert.equal(acl.length, 6);
+  // 소수 비율 함수는 정리됐다
+  assert.equal((await one("select count(*)::int n from pg_proc where proname = 'product_taxable_ratio'")).n, 0);
   for (const fn of acl) {
     assert.doesNotMatch(fn.acl, /(^|[{,])=X/, `${fn.proname}: public 실행 권한이 남아 있음`);
     assert.doesNotMatch(fn.acl, /anon=/, `${fn.proname}: anon 실행 권한이 남아 있음`);

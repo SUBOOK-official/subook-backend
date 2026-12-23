@@ -224,7 +224,10 @@ async function getNicepayPayment(tid) {
 //   부분취소 후 잔액 소진은 cancelAmt를 지정해야 한다(생략하면 2031 전체금액취소 불가).
 //   전액취소 전 거래조회로 "나이스페이 잔액 == 취소 예정액"을 확인해
 //   DB 드리프트(콘솔 부분취소 등)로 장부가 어긋나는 것을 막는다.
-async function cancelNicepayPayment({ tid, reason, cancelOrderId, cancelAmt, fullCancel = false, isRetry = false }) {
+// taxFreeAmt(취소금액 중 면세 금액): 결제창에 면세 금액을 보낸 결제의 금액 지정 취소에만 붙인다.
+//   금액을 생략하는 최초 전액취소에는 붙이지 않는다(결제 전체가 그대로 취소된다).
+//   공식 규격: https://github.com/nicepayments/nicepay-manual/blob/main/api/cancel.md
+async function cancelNicepayPayment({ tid, reason, cancelOrderId, cancelAmt, taxFreeAmt = null, fullCancel = false, isRetry = false }) {
   const resolved = await resolveNicepayKeySet(tid);
   if (!resolved.keySet) {
     if (resolved.reason === "unresolved") {
@@ -279,7 +282,10 @@ async function cancelNicepayPayment({ tid, reason, cancelOrderId, cancelAmt, ful
       orderId: cancelOrderId,
     };
     // 부분취소일 때만 cancelAmt 포함 — 전액취소는 cancelAmt 생략이 규격(있으면 2033 위험)
-    if (!fullCancel && Number.isInteger(cancelAmt) && cancelAmt > 0) body.cancelAmt = cancelAmt;
+    if (!fullCancel && Number.isInteger(cancelAmt) && cancelAmt > 0) {
+      body.cancelAmt = cancelAmt;
+      if (Number.isInteger(taxFreeAmt) && taxFreeAmt > 0) body.taxFreeAmt = Math.min(taxFreeAmt, cancelAmt);
+    }
     const resp = await fetchWithTimeout(`${apiBase}/v1/payments/${encodeURIComponent(tid)}/cancel`, {
       method: "POST",
       headers: { Authorization: auth, "Content-Type": "application/json;charset=utf-8" },
@@ -315,7 +321,7 @@ async function cancelNicepayPayment({ tid, reason, cancelOrderId, cancelAmt, ful
         inquiryStatus: inquiry?.status ?? null,
         inquiryBalanceAmt: inquiry?.balanceAmt ?? null,
       });
-      return cancelNicepayPayment({ tid, reason, cancelOrderId: retryOrderId, cancelAmt, fullCancel, isRetry: true });
+      return cancelNicepayPayment({ tid, reason, cancelOrderId: retryOrderId, cancelAmt, taxFreeAmt, fullCancel, isRetry: true });
     }
     // 여기 도달 = 진짜 실패. 운영 진단용 로그 (취소 응답 + 거래조회 결과 원본)
     console.error("[payment-cancel] nicepay cancel failed", {
@@ -323,6 +329,7 @@ async function cancelNicepayPayment({ tid, reason, cancelOrderId, cancelAmt, ful
       contract: resolved.keySet.label,
       cancelOrderId,
       cancelAmt,
+      taxFreeAmt: body.taxFreeAmt ?? null,
       cancelHttp: resp.status,
       cancelResultCode: respBody?.resultCode ?? null,
       cancelResultMsg: respBody?.resultMsg ?? null,
@@ -365,21 +372,65 @@ async function cancelNicepayPayment({ tid, reason, cancelOrderId, cancelAmt, ful
   }
 }
 
+// 이번 취소액 중 면세 금액을 DB에 묻는다(admin_get_refund_tax_free).
+// 결제창에 면세 금액을 보낸 결제(orders.pg_tax_free_amount 기록)만 값이 있고, 그 밖의 결제는 null —
+// 취소 요청에 면세 금액을 붙이지 않는다(기존 동작). 확인에 실패하면 취소를 보내지 않는다:
+// 면세 금액 없이 부분취소하면 PG의 과세·면세 잔액이 주문 기록과 어긋난다.
+async function getRefundTaxFreeAmount({ supabase, order, amount, itemIds }) {
+  const failed = {
+    ok: false,
+    code: "REFUND_TAX_FREE_LOOKUP_FAILED",
+    message: "이번 환불액 중 면세 금액을 확인하지 못해 결제를 취소하지 않았습니다. 잠시 후 다시 시도해주세요.",
+  };
+  if (!supabase) return failed;
+  try {
+    const { data, error } = await supabase.rpc("admin_get_refund_tax_free", {
+      p_order_id: order.id,
+      p_order_item_ids: (itemIds || []).map(Number),
+      p_refund_amount: amount,
+    });
+    if (error) {
+      console.error("[payment-cancel] 면세 금액 확인 실패", { orderNumber: order.order_number, error: error.message });
+      return failed;
+    }
+    const sentTaxFree = data?.pg_tax_free_amount;
+    const taxFree = data?.refund_tax_free_amount;
+    if (sentTaxFree === null || sentTaxFree === undefined) return { ok: true, taxFreeAmt: null };
+    if (!Number.isInteger(taxFree) || taxFree < 0 || taxFree > amount) {
+      console.error("[payment-cancel] 면세 금액 값 이상", { orderNumber: order.order_number, amount, taxFree });
+      return failed;
+    }
+    return { ok: true, taxFreeAmt: taxFree };
+  } catch (err) {
+    console.error("[payment-cancel] 면세 금액 확인 오류", { orderNumber: order.order_number, error: err?.message });
+    return failed;
+  }
+}
+
 // 프로바이더 공통 진입점 — pg_provider('nicepay'|'toss', 레거시 null=toss)로 분기
-async function cancelPgPayment({ order, reason, amount, itemIds }) {
+async function cancelPgPayment({ order, reason, amount, itemIds, supabase }) {
   const provider = order.pg_provider || "toss";
   const refundedBefore = Number(order.refunded_amount ?? 0);
 
   if (provider === "nicepay") {
+    // 최초 전액취소만 금액 생략. 기존 부분취소가 있으면 남은 전액도 금액을 지정한다.
+    // 공식 규격: https://github.com/nicepayments/nicepay-manual/wiki/api-cancel
+    const fullCancel = refundedBefore === 0 && amount === Number(order.total_amount ?? 0);
+    // 금액을 지정하는 취소는 이번 취소액 중 면세 금액을 함께 보낸다(면세 금액을 보낸 결제만)
+    let taxFreeAmt = null;
+    if (!fullCancel) {
+      const taxFree = await getRefundTaxFreeAmount({ supabase, order, amount, itemIds });
+      if (!taxFree.ok) return taxFree;
+      taxFreeAmt = taxFree.taxFreeAmt;
+    }
     return cancelNicepayPayment({
       tid: order.payment_key,
       reason,
       // 취소 요청별 고유 + 재시도엔 결정적: 환불 누계(이번 포함)를 접미사로 사용
       cancelOrderId: `${order.order_number}-R${refundedBefore + amount}`,
       cancelAmt: amount,
-      // 최초 전액취소만 금액 생략. 기존 부분취소가 있으면 남은 전액도 금액을 지정한다.
-      // 공식 규격: https://github.com/nicepayments/nicepay-manual/wiki/api-cancel
-      fullCancel: refundedBefore === 0 && amount === Number(order.total_amount ?? 0),
+      taxFreeAmt,
+      fullCancel,
     });
   }
 
@@ -447,7 +498,7 @@ export default async function handler(req, res) {
       return res.status(400).json(makeErrorResponse({ error: "반품 번호가 올바르지 않습니다.", code: 400, detail: "INVALID_RETURN_ID" }));
     }
     const result = await processReturnRefund({ supabase, returnId, action, transferReference, acknowledgeRecovery,
-      cancelPayment: cancelPgPayment, getPayment: getReturnPayment });
+      cancelPayment: (args) => cancelPgPayment({ ...args, supabase }), getPayment: getReturnPayment });
     return res.status(result.status).json(result.body);
   }
   if (!orderId) {
@@ -498,7 +549,7 @@ export default async function handler(req, res) {
     let pgCancelled = false;
     let pgAlreadyCancelled = false;
     if (order.payment_key) {
-      const cancelRes = await cancelPgPayment({ order, reason, amount, itemIds });
+      const cancelRes = await cancelPgPayment({ order, reason, amount, itemIds, supabase });
       if (!cancelRes.ok) {
         // PG 취소 실패 → DB는 건드리지 않고 종료 (구매자 불리 상태 방지)
         return res.status(502).json(makeErrorResponse({ error: cancelRes.message, code: cancelRes.code }));

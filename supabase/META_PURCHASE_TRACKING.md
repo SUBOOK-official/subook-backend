@@ -67,6 +67,29 @@ where j.jobname='subook-meta-purchase-sweep' order by d.runid desc limit 10;
 - Meta는 동일 이벤트 이름+ID를 이용해 중복을 제거한다. 오래된 failed를 무조건 재전송하면 안 된다. 원인을 고친 뒤 수신 여부·발생 시간·중복 제거 기간을 검토해 수동 복구한다.
 - 서버 전용 Purchase로 전환하면 ‘픽셀 대비 전환 API 커버율’이나 브라우저/서버 중복 제거 비율이 이전과 달라질 수 있다. 이것을 곧바로 누락으로 판단하지 말고 실제 새 결제와 outbox 수신 결과를 대조한다.
 
+## 일성월심 데이터 세트 — 2026-12-26 추가
+
+일성월심 광고는 별도 광고 계정·데이터 세트로 집행한다. 데이터 세트 `일성월심_웹` `1648318823270330`, 비즈니스 `2074206039938552`, 광고 계정 `1302980112044937`.
+migration `20261226104954_meta_ilseong_purchase_delivery.sql`. 위 수북 데이터 세트 전송(함수·표·크론)은 그대로 두고 옆에 붙였다.
+
+- **보내는 주문:** 일성월심 상품(앱 패키지로 지정된 상품, `ilseong_app_products`)이 한 권이라도 들어 있는 주문만. 중고 교재만 산 주문은 보내지 않는다. 금액은 수북 쪽과 같은 주문 전체 `total_amount`.
+- **방식:** 기존 큐(`meta_purchase_outbox`)에 주문이 적재될 때 트리거 `trg_meta_purchase_outbox_ilseong_copy`가 같은 event_id·발생 시각·payload를 `meta_ilseong_purchase_outbox`에 복사한다. 복사 실패는 삼키므로 수북 쪽 적재·결제에 영향이 없다.
+- **전송:** 크론 `subook-meta-ilseong-purchase-sweep`(매분) → `meta_ilseong_purchase_sweep` → `https://graph.facebook.com/v26.0/1648318823270330/events`. 재시도·만료·payload 정리 규칙은 수북 쪽과 같다.
+- **스위치:** `meta_tracking_config.enabled`를 같이 쓴다. 끄면 두 데이터 세트 모두 멈춘다.
+- **토큰:** Vault `meta_ilseong_capi_access_token`. 이벤트 관리자 → 일성월심_웹 → 설정 → 전환 API → 직접 통합 → Dataset Quality API 없이 설정 → 액세스 토큰 만들기. **토큰이 없으면 적재만 하고 보내지 않는다.** 결제 뒤 36시간 안에 토큰을 넣으면 원래 결제 시각으로 보내고, 넘기면 failed가 된다.
+- **브라우저 쪽(frontend `lib/metaPixel.js`·`lib/analytics.js`):** 방문 기록은 전 페이지에서 두 데이터 세트 모두에 보낸다. 상세 조회·장바구니·찜·결제 시작·결제수단 이벤트는 일성월심 상품이 들어 있을 때만 일성월심 데이터 세트에도 보낸다(`trackSingle`). `/ilseong-wolsim` 전용 페이지의 진입은 ViewContent, 옵션 창의 「구매하기」는 AddToCart로 두 데이터 세트 모두에 보낸다. 구매는 브라우저에서 보내지 않는다.
+- **검증:** `tests/meta_ilseong_purchase_delivery.sql`(BEGIN/ROLLBACK 전용). 2026-12-26 운영 DB에서 migration 본문과 함께 한 트랜잭션으로 실행 후 롤백해 통과를 확인했다.
+
+```sql
+select status, count(*), min(event_time) as oldest_event, max(confirmed_at) as latest_success
+from public.meta_ilseong_purchase_outbox group by status;
+select order_id, event_time, attempts, last_http_status, last_error
+from public.meta_ilseong_purchase_outbox
+where status='failed' or (status='pending' and event_time < now()-interval '15 minutes')
+order by event_time;
+select exists(select 1 from vault.secrets where name='meta_ilseong_capi_access_token') as token_registered;
+```
+
 ## 중단·롤백
 
 `update public.meta_tracking_config set enabled=false where singleton;`으로 서버 전송을 중단할 수 있다. 이 동안 큐 적재는 유지되며 재시도 기간을 넘긴 주문은 failed가 된다.

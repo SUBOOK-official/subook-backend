@@ -78,8 +78,11 @@ export function createIlseongClient({
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     let response;
+    let text;
     try {
       response = await fetchImpl(url.toString(), { method, headers, body: body ?? undefined, signal: controller.signal });
+      // 본문을 다 받을 때까지 시간 제한 안에 둔다(머리만 오고 본문이 멈추면 크론이 끝까지 매달린다)
+      text = await response.text();
     } catch (err) {
       const timedOut = err?.name === "AbortError";
       throw new IlseongApiError(timedOut ? `앱 서버 응답 시간 초과 (${timeoutMs}ms)` : `앱 서버 연결 실패: ${err?.message || err}`, {
@@ -89,7 +92,6 @@ export function createIlseongClient({
       clearTimeout(timer);
     }
 
-    const text = await response.text().catch(() => "");
     let data = null;
     try {
       data = text ? JSON.parse(text) : null;

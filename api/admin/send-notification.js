@@ -598,7 +598,21 @@ export default async function handler(req, res) {
 
   // 사이트 내 알림 센터에 미러링 (recipientUserId가 있을 때만)
   // 알림톡 발송 실패해도 사이트 내 알림은 노출 (사용자가 보장적으로 확인 가능)
-  if (recipientUserId) {
+  // 앱 이용 안내는 실패하면 대기열이 몇 분 간격으로 다시 보낸다 — 사이트 알림은 첫 시도에만 남긴다
+  let alreadyMirrored = false;
+  if (recipientUserId && notificationType === "app_guide" && allowDuplicate !== true) {
+    const { data: earlier } = await supabase
+      .from("notification_logs")
+      .select("id")
+      .eq("notification_type", notificationType)
+      .eq("ref_type", refType)
+      .eq("ref_id", refId)
+      .eq("status", "failed")
+      .neq("id", pendingRowId ?? 0)
+      .limit(1);
+    alreadyMirrored = Boolean(earlier?.length);
+  }
+  if (recipientUserId && !alreadyMirrored) {
     const inAppTitle = buildInAppTitle(notificationType, templateVariables || {});
     const inAppRefUrl = buildInAppRefUrl(notificationType, refType, refId, templateVariables || {});
     // admin_create_member_notification은 service_role 전용 RPC다. 어드민 토큰으로 들어온 요청의

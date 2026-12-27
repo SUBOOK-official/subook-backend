@@ -41,9 +41,13 @@ before(async () => {
       payment_method text,payment_key text,pg_provider text,payment_status text default 'paid',refunded_amount integer default 0,
       applied_member_coupon_id bigint,refund_requested_at timestamptz,refund_request_reason text,refund_request_resolved_at timestamptz,
       refunded_at timestamptz,refund_reason text,created_at timestamptz default now(),updated_at timestamptz,auto_confirm_at timestamptz,confirmed_at timestamptz,tracking_number text,points_used integer default 0);
-    create table books(id bigint primary key,status text,is_public boolean,shipment_id bigint,condition_grade text);
+    create table books(id bigint primary key,status text,is_public boolean,shipment_id bigint,condition_grade text,product_id bigint);
     create table order_items(id bigint primary key,order_id bigint references orders(id),book_id bigint references books(id),title text,total_price integer,
-      refunded_at timestamptz,refund_amount integer,refund_reason text,restock_held_at timestamptz,quantity integer default 1,unit_price integer);
+      refunded_at timestamptz,refund_amount integer,refund_reason text,restock_held_at timestamptz,quantity integer default 1,unit_price integer,product_id bigint);
+    create table ilseong_app_products(product_id bigint primary key);
+    insert into ilseong_app_products values (777);
+    create table ilseong_app_settings(id smallint primary key,return_shipping_fee integer);
+    insert into ilseong_app_settings values (1,8000);
     create table settlements(id bigint generated always as identity,order_id bigint,book_id bigint,status text,cancelled_at timestamptz,
       recovery_required_at timestamptz,refund_reason text,updated_at timestamptz,
       seller_user_id uuid,order_item_id bigint,sale_amount integer,fee_percent numeric,fee_amount integer,net_amount integer,box_cost_deducted integer,
@@ -94,6 +98,10 @@ before(async () => {
   await db.exec(settlementSource.match(/CREATE OR REPLACE FUNCTION public\.create_settlements_for_order\([\s\S]*?\$function\$\s*;/)[0]);
   await db.exec(await readFile(new URL("../supabase/migrations/20261005134046_delivered_defect_no_return_refund.sql",import.meta.url),"utf8"));
   await db.exec(await readFile(new URL("../supabase/migrations/20261005145939_member_refund_request_items.sql",import.meta.url),"utf8"));
+  // 일성월심 반품비(20261227101500)까지 반영된 지금의 검수 함수로 아래 시험을 모두 돌린다
+  const launch=await readFile(new URL("../supabase/migrations/20261227101500_ilseong_launch_sale_rules.sql",import.meta.url),"utf8");
+  await db.exec(launch.match(/alter table public\.order_return_cases[^;]*;/g).join('\n'));
+  await db.exec(launch.match(/create or replace function public\.admin_review_order_return\([\s\S]*?\$function\$;/)[0]);
 });
 after(async () => { await db.close(); });
 
@@ -129,6 +137,19 @@ test("도착·검수 전 차단, 일부 도착 차단, 승인만으로 금전·�
   const stored = (await query("select status,refunded_amount,refund_request_resolved_at from orders where id=$1",[order.id]))[0];
   assert.equal(stored.status,"refunded"); assert.equal(stored.refunded_amount,17000); assert.ok(stored.refund_request_resolved_at);
   assert.ok((await query("select status from books where id=any($1)",[order.ids])).every(row=>row.status === "on_sale"));
+});
+
+test("일성월심 패키지: 단순 변심은 8,000원, 두 세트부터는 박스 수를 보고 직접 넣는다",async()=>{
+  const ilseong=async(options)=>{const order=await fixture(options);await query("update order_items set product_id=777 where order_id=$1",[order.id]);return order;};
+  const single=await ilseong({total:262500,shipping:3500,prices:[259000]}); let id=await start(single);
+  await receive(id,single.ids);
+  await assert.rejects(approve(id,{amount:250000,fee:8001,note:"박스 한 개 기준"}),/0~8,000원/);
+  let result=await approve(id); assert.equal(result.shipping_deduction,8000); assert.equal(result.refund_amount,254500);
+  const pair=await ilseong({total:521500,shipping:3500,prices:[259000,259000]}); id=await start(pair); await receive(id,pair.ids);
+  await assert.rejects(approve(id),/최종 환불액/);
+  result=await approve(id,{amount:505500,fee:16000,note:"박스 두 개 왕복 배송비"}); assert.equal(result.shipping_deduction,16000);
+  const fault=await ilseong({total:262500,shipping:3500,prices:[259000]}); id=await start(fault,"seller_fault"); await receive(id,fault.ids);
+  assert.equal((await approve(id)).refund_amount,262500);
 });
 
 test("무료배송·하자·발송 전 취소·쿠폰 적용 주문의 실제 결제잔액 기준",async()=>{

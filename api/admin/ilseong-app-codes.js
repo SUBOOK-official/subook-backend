@@ -18,7 +18,8 @@ import { fetchSolapiTemplateStatus, getSolapiTemplateId } from "../_lib/solapiTe
  * 크론(매분, Authorization: Bearer CRON_SECRET, GET):
  *   ILSEONG_API_BASE_URL·ILSEONG_PARTNER_SECRET가 없으면 앱 서버를 부르지 않고, 켜져 있던 판매만 끈다.
  *   있으면 ilseong_app_jobs에서 주문을 하나씩 가져와 발급 → 환불 폐기 → 앱 이용 안내 알림톡 순으로 맞춘다.
- *   실패는 ilseong_app_finish_job이 1·2·4…분(최대 6시간) 간격으로 다시 잡고, 12회 넘으면 운영 경보.
+ *   실패는 ilseong_app_finish_job이 1·2·4…분(최대 6시간) 간격으로 다시 잡는다. 다시 해도 같은 오류는 첫 실패에,
+ *   그 밖의 오류는 4번째 실패에 한 번 슬랙으로 알리고, 12회 넘으면 멈추고 운영 경보.
  *
  * 관리 API(관리자 로그인 토큰):
  *   GET  ?action=overview                         연결 여부·설정·대기열·앱 패키지 상품
@@ -35,6 +36,9 @@ import { fetchSolapiTemplateStatus, getSolapiTemplateId } from "../_lib/solapiTe
 
 const RUN_BUDGET_MS = 20_000;
 const MAX_JOBS_PER_RUN = 25;
+const NOTIFY_TIMEOUT_MS = 15_000;
+// 다시 보내도 같은 결과인 오류의 표시. ilseong_app_finish_job이 이 말로 시작하는 오류를 첫 실패에 바로 알린다.
+const NEEDS_CHECK_PREFIX = "[확인 필요] ";
 
 function makeErrorResponse(error, code) {
   return { error: String(error || "Request failed."), code: String(code || "UNKNOWN") };
@@ -114,6 +118,7 @@ export function makeNotifier({ baseUrl, cronSecret, fetchImpl = globalThis.fetch
           allowDuplicate: Boolean(allowDuplicate),
           templateVariables: {},
         }),
+        signal: AbortSignal.timeout(NOTIFY_TIMEOUT_MS),
       });
       const data = await response.json().catch(() => ({}));
       if (response.ok && data?.success) return { ok: true, deduped: Boolean(data.deduped) };
@@ -170,7 +175,9 @@ export async function runQueue({ service, config, notify, clientFactory = create
       const context = await rpc("ilseong_app_order_context", { p_order_id: job.order_id });
       await syncOrder({ context, client, rpc, notify });
     } catch (err) {
-      errorMessage = err instanceof IlseongApiError ? err.message : `처리 오류: ${err?.message || err}`;
+      errorMessage = err instanceof IlseongApiError
+        ? `${err.retryable ? "" : NEEDS_CHECK_PREFIX}${err.message}`
+        : `처리 오류: ${err?.message || err}`;
       console.error("ilseong-app-codes job failed", job.id, job.order_id, errorMessage);
     }
     const finished = await rpc("ilseong_app_finish_job", { p_job_id: job.id, p_error: errorMessage });

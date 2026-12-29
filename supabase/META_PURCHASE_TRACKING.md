@@ -90,6 +90,13 @@ order by event_time;
 select exists(select 1 from vault.secrets where name='meta_ilseong_capi_access_token') as token_registered;
 ```
 
+## 브라우저 이벤트의 회원 매칭 — 2026-12-29 준비, 아직 꺼짐
+
+- 마케팅에 동의한 회원이 로그인해 있으면 두 픽셀의 모든 이벤트에 이메일·전화번호 SHA-256 해시를 함께 보낸다. 대상과 정규화 규칙은 위 서버 구매 이벤트와 같고, 원문은 픽셀에 넘기지 않는다.
+- **켜는 법:** frontend `lib/metaPixel.js`의 `META_MEMBER_MATCHING_STARTS_AT`에 시작 시각을 넣고 배포한다. 처리방침 제9조④와 국외 이전 표 문구가 함께 나온다. 처리방침 제13조에 따라 공지사항 게시일부터 7일이 지난 시각만 넣고, `POLICY_LAST_REVISED_DATES.privacy`도 갱신한다.
+- 로그아웃·동의 철회·계정 전환 때는 실은 정보를 지울 수 없어 `fbq('consent','revoke')`로 새로고침 전까지 전송을 멈춘다.
+- **주의(2026-12-29 확인):** 수북 데이터 세트는 Meta 자동 고급 매칭이 켜져 있어, 동의 여부와 관계없이 입력칸의 이메일 해시와 회사 문의 메일 해시가 함께 나간다. 일성월심 데이터 세트는 꺼져 있다. 수북 픽셀의 init 앞에서 `fbq('set','autoConfig',false,픽셀ID)`를 부르면 둘 다 멈추는 것을 시험으로 확인했다(버튼 클릭 자동 이벤트·페이지 메타데이터 전송도 같이 꺼진다).
+
 ## 중단·롤백
 
 `update public.meta_tracking_config set enabled=false where singleton;`으로 서버 전송을 중단할 수 있다. 이 동안 큐 적재는 유지되며 재시도 기간을 넘긴 주문은 failed가 된다.

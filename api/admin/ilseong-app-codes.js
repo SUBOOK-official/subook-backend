@@ -7,6 +7,7 @@ import {
   isValidRef,
   syncOrder,
 } from "../_lib/ilseongPartner.js";
+import { internalApiBaseUrl, toErrorText } from "../_lib/internalApi.js";
 import { fetchSolapiTemplateStatus, getSolapiTemplateId } from "../_lib/solapiTemplates.js";
 
 /**
@@ -24,6 +25,7 @@ import { fetchSolapiTemplateStatus, getSolapiTemplateId } from "../_lib/solapiTe
  * 관리 API(관리자 로그인 토큰):
  *   GET  ?action=overview                         연결 여부·설정·대기열·앱 패키지 상품
  *   POST {action:"save_settings", salesEnabled?, refundPolicy?, appDownloadUrl?}   보내지 않은 것은 그대로 둔다
+ *   POST {action:"set_guide_sending", enabled}    앱 이용 안내 알림톡 보내기 켜기·끄기. 켜면 기다리던 주문에 바로 나간다
  *   POST {action:"guide_template"}                앱 이용 안내 알림톡의 카카오 검수 상태
  *   POST {action:"order", orderNumber}            주문의 앱 등록 상태(코드는 담지 않는다)
  *   POST {action:"retry", orderId}                지금 다시 처리
@@ -96,12 +98,6 @@ function rpcCaller(service) {
   };
 }
 
-function selfBaseUrl(req) {
-  const protocol = req.headers["x-forwarded-proto"] || "https";
-  const host = req.headers["x-forwarded-host"] || req.headers.host;
-  return `${protocol}://${host}`;
-}
-
 // 알림톡은 기존 send-notification(솔라피)을 그대로 쓴다. 수신번호·주문번호는 그쪽이 주문에서 다시 읽는다.
 export function makeNotifier({ baseUrl, cronSecret, fetchImpl = globalThis.fetch }) {
   return async ({ order, allowDuplicate }) => {
@@ -122,7 +118,7 @@ export function makeNotifier({ baseUrl, cronSecret, fetchImpl = globalThis.fetch
       });
       const data = await response.json().catch(() => ({}));
       if (response.ok && data?.success) return { ok: true, deduped: Boolean(data.deduped) };
-      return { ok: false, error: data?.error || `HTTP ${response.status}` };
+      return { ok: false, error: [toErrorText(data?.error), `HTTP ${response.status}`].filter(Boolean).join(" · ") };
     } catch (err) {
       return { ok: false, error: err?.message || String(err) };
     }
@@ -226,18 +222,18 @@ const GUIDE_TEMPLATE_NOT_APPROVED = {
   REJECTED: "카카오 검수에서 반려됐습니다",
 };
 
-function requireGuideTemplateApproved(status) {
+function requireGuideTemplateApproved(status, blocked = "판매를 켤") {
   if (GUIDE_TEMPLATE_NOT_APPROVED[status]) {
-    const error = new Error(`앱 이용 안내 알림톡이 승인되지 않아 판매를 켤 수 없습니다. (${GUIDE_TEMPLATE_NOT_APPROVED[status]})`);
+    const error = new Error(`앱 이용 안내 알림톡이 승인되지 않아 ${blocked} 수 없습니다. (${GUIDE_TEMPLATE_NOT_APPROVED[status]})`);
     error.statusCode = 409;
     error.code = "APP_GUIDE_TEMPLATE_NOT_APPROVED";
     throw error;
   }
 }
 
-function requireGuideTemplate(guideTemplateId) {
+function requireGuideTemplate(guideTemplateId, blocked = "판매를 켤") {
   if (!guideTemplateId) {
-    const error = new Error("앱 이용 안내 알림톡 템플릿 번호가 아직 없어 판매를 켤 수 없습니다. 솔라피에 템플릿을 등록하고 번호를 넣은 뒤 켜 주세요.");
+    const error = new Error(`앱 이용 안내 알림톡 템플릿 번호가 아직 없어 ${blocked} 수 없습니다. 솔라피에 템플릿을 등록하고 번호를 넣은 뒤 켜 주세요.`);
     error.statusCode = 409;
     error.code = "APP_GUIDE_TEMPLATE_MISSING";
     throw error;
@@ -276,6 +272,20 @@ export async function handleAdminAction({
       guideTemplateReady: Boolean(guideTemplateId),
       guideTemplateStatus: guideTemplateId ? await templateStatus(guideTemplateId) : "UNKNOWN",
     };
+  }
+
+  // 앱 이용 안내 알림톡을 보내기 시작하거나 멈춘다. 켜면 기다리던 주문이 대기열에 다시 올라가 1–2분 안에 나간다.
+  if (action === "set_guide_sending") {
+    if (typeof body.enabled !== "boolean") {
+      const error = new Error("enabled(true/false)가 필요합니다.");
+      error.statusCode = 400;
+      throw error;
+    }
+    if (body.enabled) {
+      requireGuideTemplate(guideTemplateId, "안내를 보낼");
+      requireGuideTemplateApproved(await templateStatus(guideTemplateId), "안내를 보낼");
+    }
+    return rpc("ilseong_app_set_guide_sending", { p_enabled: body.enabled, p_actor: userId ?? null });
   }
 
   if (action === "save_settings") {
@@ -356,7 +366,7 @@ export default async function handler(req, res) {
     return res.status(500).json(makeErrorResponse("Missing Supabase configuration", "CONFIG_MISSING"));
   }
   const config = getIlseongConfig();
-  const notify = makeNotifier({ baseUrl: selfBaseUrl(req), cronSecret });
+  const notify = makeNotifier({ baseUrl: internalApiBaseUrl(req), cronSecret });
 
   // 1) 크론
   if (cronSecret && token === cronSecret) {

@@ -165,6 +165,8 @@ export function chunk(list, size = ILSEONG_MAX_LINES_PER_REQUEST) {
 // ── 주문 한 건 맞추기 ─────────────────────────────────────────
 // 줄 상태를 보고 발급 → 폐기 → 알림 순서로 처리한다. 각 단계는 다시 해도 같은 결과(멱등).
 // 앱 코드는 앱 서버와 이 서버 사이의 안쪽 기록이다(구매와 앱 교재 권한을 잇는다). 구매자·관리 화면에는 내보내지 않는다.
+// 앱 이용 안내는 settings.guide_send_enabled가 켜져 있을 때만 보낸다(앱이 스토어에 나오기 전에는 모아 둔다).
+// 켜는 순간 ilseong_app_set_guide_sending이 기다리던 주문을 대기열에 다시 올린다.
 // deps: { client, rpc(name, args) → data, notify({ order, lines, allowDuplicate }) → { ok, error } }
 export async function syncOrder({ context, client, rpc, notify }) {
   const order = context?.order;
@@ -226,10 +228,14 @@ export async function syncOrder({ context, client, rpc, notify }) {
   const freshLines = Array.isArray(fresh?.lines) ? fresh.lines : [];
   const toNotify = freshLines.filter((line) =>
     line.code && ["issued", "redeemed"].includes(line.status) && !line.notified_at && !line.revoke_requested_at);
+  const settings = fresh?.settings ?? context.settings;
+  if (toNotify.length > 0 && settings?.guide_send_enabled !== true) {
+    return { ok: true, ...result, held: toNotify.length };
+  }
   if (toNotify.length > 0) {
     const sent = await notify({
       order: fresh.order ?? order,
-      settings: fresh.settings ?? context.settings,
+      settings,
       lines: toNotify,
       allowDuplicate: false,
     });

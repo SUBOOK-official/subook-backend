@@ -1,4 +1,5 @@
 import { createClient } from "@supabase/supabase-js";
+import { internalApiBaseUrl } from "../_lib/internalApi.js";
 
 /**
  * 배송중 주문 자동 배송완료 Cron (2026-07-24)
@@ -284,6 +285,7 @@ async function notifyBuyerDelivered({ baseUrl, cronSecret, order }) {
       },
       body: JSON.stringify(body),
     });
+    if (!response.ok) console.error("notifyBuyerDelivered failed:", order.id, response.status);
     return { ok: response.ok, status: response.status };
   } catch (err) {
     console.error("notifyBuyerDelivered fetch failed:", err.message);
@@ -349,9 +351,7 @@ export default async function handler(req, res) {
       // 토큰은 배치당 1회 발급 (1Day 토큰 — 규격서 p6)
       const token = await getOneDayToken(cfg);
 
-      const protocol = req.headers["x-forwarded-proto"] || "https";
-      const host = req.headers["x-forwarded-host"] || req.headers.host;
-      const baseUrl = `${protocol}://${host}`;
+      const baseUrl = internalApiBaseUrl(req);
 
       // 함수 실행 한도(300s) 가드: CJ가 전건 타임아웃하는 최악 케이스에도 한도 전에
       // 멈추고 나머지는 다음 크론으로 이월 (미전환 건은 shipping으로 남아 자동 재시도).
